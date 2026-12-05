@@ -72,18 +72,20 @@ REGISTRY = {
 
 
 def _hex32(value):
-    text = str(value).lower()
+    text = str(value)
     if len(text) != 32 or any(char not in HEX for char in text):
         raise ValueError(ERROR)
     return text
 
 
 def _unb64(text):
-    cleaned = text.rstrip("=")
-    if not cleaned or len(cleaned) % 4 == 1:
+    cleaned = str(text)
+    if not cleaned or "=" in cleaned or len(cleaned) % 4 == 1:
+        raise ValueError(ERROR)
+    if any(char not in B64_CHARS for char in cleaned):
         raise ValueError(ERROR)
     try:
-        raw = base64.b64decode(cleaned + "=" * (-len(cleaned) % 4))
+        raw = base64.b64decode(cleaned + "=" * (-len(cleaned) % 4), validate=True)
     except (binascii.Error, ValueError) as exc:
         raise ValueError(ERROR) from exc
     return raw
@@ -94,7 +96,7 @@ def registry_entry(aaguid):
     text = _hex32(aaguid)
     entry = REGISTRY.get(text)
     if entry is None:
-        entry = REGISTRY["0a1b2c3d4e5f60718293a4b5c6d7e8f9"]
+        raise ValueError(ERROR)
     return {
         "aaguid": text,
         "vendor": entry["vendor"],
@@ -111,14 +113,12 @@ def parse_auth_data(auth_data):
     if len(raw) < 55:
         raise ValueError(ERROR)
     flags = raw[32]
-    if not (flags & FLAG_UP or flags & FLAG_UV):
-        raise ValueError(ERROR)
-    if not flags & FLAG_AT:
+    if not (flags & FLAG_UP and flags & FLAG_AT):
         raise ValueError(ERROR)
     sign_count = int.from_bytes(raw[33:37], "big")
     aaguid = raw[37:53].hex()
     length = int.from_bytes(raw[53:55], "big")
-    if length < 8 or length > MAX_CRED:
+    if length < MIN_CRED or length > MAX_CRED:
         raise ValueError(ERROR)
     credential_id = raw[55 : 55 + length]
     if len(credential_id) != length:
@@ -139,9 +139,10 @@ def attestation_profile(aaguid):
     return {
         "aaguid": entry["aaguid"],
         "vendor": entry["vendor"],
+        "model": entry["model"],
         "kind": entry["kind"],
         "formats": entry["formats"],
-        "uv_required": entry["status"] != "active",
+        "uv_required": entry["kind"] == "platform",
     }
 
 
@@ -164,7 +165,10 @@ def verify_attestation(state, statement):
     if fmt not in state["formats"]:
         result["reason"] = "attestation_format_unsupported"
         return result
-    if sig[:16].lower() != _attestation_digest(state["aaguid"], state["credential_id"], fmt)[:16]:
+    if len(sig) != 32 or any(char not in HEX for char in sig):
+        result["reason"] = "attestation_signature_mismatch"
+        return result
+    if sig != _attestation_digest(state["aaguid"], state["credential_id"], fmt):
         result["reason"] = "attestation_signature_mismatch"
         return result
     result["state"] = "ok"
@@ -175,11 +179,11 @@ def evaluate_policy(state, uv=None):
     """Decide whether the authenticator may be enrolled."""
     status = state["status"]
     verified = bool(state.get("uv") if uv is None else uv)
-    if status == "revoked" and not verified:
+    if status == "revoked":
         return {"decision": "deny", "reason": "authenticator_revoked"}
     if state["vendor"] not in ALLOWED_VENDORS:
         return {"decision": "deny", "reason": "vendor_not_allowed"}
-    if state["kind"] == "platform" and int(state["sign_count"]) < 0:
+    if state["kind"] == "platform" and int(state["sign_count"]) <= 0:
         return {"decision": "deny", "reason": "sign_count_required"}
     if state["kind"] == "platform" and not verified:
         return {"decision": "deny", "reason": "user_verification_required"}
@@ -192,7 +196,7 @@ def _reject(result, stage, reason):
     result["state"] = "rejected"
     result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
     result["aaguid"] = ""
     result["vendor"] = ""
     result["credential_id"] = ""
